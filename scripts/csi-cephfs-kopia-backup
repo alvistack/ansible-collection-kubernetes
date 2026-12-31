@@ -1,0 +1,92 @@
+#!/bin/bash
+
+# Copyright 2027 Wong Hoi Sing Edison <hswong3i@pantarei-design.com>
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -euxo pipefail
+
+# https://github.com/restic/restic/issues/1988
+export GOGC=20
+
+PID_FILE="/var/run/${0##*/}.pid"
+LOG_FILE="/var/log/${0##*/}.log"
+TIMESTAMP=${TIMESTAMP:-$(date +%s)}
+
+CEPHFS_DIR=${CEPHFS_DIR:-"/var/lib/csi-cephfs"}
+CEPHFS_SNAPSHOT_DIR=${CEPHFS_SNAPSHOT_DIR:-"$CEPHFS_DIR/.snap/$TIMESTAMP"}
+
+KOPIA_REPOSITORY=${KOPIA_REPOSITORY:-"/root/backups/kopia/csi-cephfs"}
+KOPIA_PASSWORD_FILE=${KOPIA_PASSWORD_FILE:-"/root/.ssh/id_ed25519"}
+KOPIA_CONFIG_FILE=${KOPIA_CONFIG_FILE:-"/root/.config/kopia/repository.config"}
+
+KOPIA_KEEP_HOURLY=${KOPIA_KEEP_HOURLY:-"24"}
+KOPIA_KEEP_DAILY=${KOPIA_KEEP_DAILY:-"7"}
+KOPIA_KEEP_WEEKLY=${KOPIA_KEEP_WEEKLY:-"5"}
+KOPIA_KEEP_MONTHLY=${KOPIA_KEEP_MONTHLY:-"12"}
+KOPIA_KEEP_YEARLY=${KOPIA_KEEP_YEARLY:-"7"}
+
+exec 9>"$PID_FILE"
+flock -n 9 || exit 1
+renice 10 -p $$
+echo $$ 1>&9
+
+exec 1> >(tee -a "$LOG_FILE") 2>&1
+
+export KOPIA_PASSWORD
+KOPIA_PASSWORD="$(<"$KOPIA_PASSWORD_FILE")"
+
+# KOPIA - Init or Connect
+mkdir -p "$KOPIA_REPOSITORY" "$(dirname "$KOPIA_CONFIG_FILE")"
+if [[ ! -f "$KOPIA_REPOSITORY/kopia.repository.f" ]]; then
+    kopia repository create filesystem \
+        --path "$KOPIA_REPOSITORY" \
+        --config-file "$KOPIA_CONFIG_FILE"
+else
+    kopia repository connect filesystem \
+        --path "$KOPIA_REPOSITORY" \
+        --config-file "$KOPIA_CONFIG_FILE"
+fi
+
+# KOPIA - Retention Policy (global so changing .snap/$TIMESTAMP still groups together)
+kopia policy set --global \
+    --config-file "$KOPIA_CONFIG_FILE" \
+    --keep-hourly "$KOPIA_KEEP_HOURLY" \
+    --keep-daily "$KOPIA_KEEP_DAILY" \
+    --keep-weekly "$KOPIA_KEEP_WEEKLY" \
+    --keep-monthly "$KOPIA_KEEP_MONTHLY" \
+    --keep-yearly "$KOPIA_KEEP_YEARLY"
+
+# CEPHFS - Snapshot
+findmnt -M "$CEPHFS_DIR" >/dev/null 2>&1 || mount "$CEPHFS_DIR"
+mkdir -p "$CEPHFS_SNAPSHOT_DIR"
+
+# KOPIA - Backup (use --override-source so snapshot history stays under one path)
+pushd "$CEPHFS_SNAPSHOT_DIR"
+ionice -c2 nice -n19 kopia snapshot create . \
+    --config-file "$KOPIA_CONFIG_FILE" \
+    --override-source="$CEPHFS_DIR"
+popd
+
+# CEPHFS - Cleanup
+rmdir "$CEPHFS_SNAPSHOT_DIR"
+
+# KOPIA - Maintenance (prune / GC)
+ionice -c2 nice -n19 kopia maintenance run \
+    --config-file "$KOPIA_CONFIG_FILE" \
+    --full
+
+# KOPIA - Snapshots
+kopia snapshot list \
+    --config-file "$KOPIA_CONFIG_FILE" \
+    --all
